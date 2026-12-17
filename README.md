@@ -1,422 +1,66 @@
-# SPAGNet – GEN1 Event-based GNN Detector
+# SPAGNet: object detection on event-camera data with a graph neural network
 
-**University Project · Technische Hochschule Ingolstadt**
+Event cameras do not record frames. Each pixel reports a change in brightness the moment it happens, as an event `(x, y, time, polarity)`. Most detectors first turn these events back into images and run a CNN on them. I wanted to try the other way: keep the events as a graph and let a graph neural network work on them directly.
 
-Research-oriented prototype for **object detection on event-based camera data** using a hybrid **Graph Neural Network (GNN) + CNN architecture**.
+I built this detector on my own during my master's at Technische Hochschule Ingolstadt, on the Prophesee GEN1 automotive dataset (cars and pedestrians).
 
-SPAGNet explores how asynchronous event streams can be represented as graphs, processed with **GATv2**, and converted into dense feature maps for object detection.
+![SPAGNet architecture](fig4_architecture.png)
 
-**Focus:** Event-based Vision · GNNs · GATv2 · Object Detection · PyTorch Geometric · GPU Memory Constraints
+## How it works
 
----
+1. **Graph:** every event becomes a node, neighbouring events in space and time are connected by edges. Preprocessing follows AEGNN.
+2. **GNN backbone:** three GATv2 layers (4 attention heads, hidden size 128, residual connections, LayerNorm) learn features on the irregular graph.
+3. **Back to a grid:** the node features are scattered onto 2D feature maps at stride 8 and stride 16. This GNN + CNN hybrid follows DAGR.
+4. **Detection:** a small CNN head per scale predicts boxes, objectness and classes. YOLO-style loss, then non-maximum suppression.
 
-## Architecture Overview
+My own parts are the GATv2 backbone, the adaptive event buffer, the loss with label smoothing, the full training pipeline and a live visualisation of detections on recorded event files.
 
-![SPAGNet Architecture](./fig4_architecture.png)
+## The main problem: GPU memory
 
-The model follows a hybrid processing pipeline:
+Some event graphs have around 800,000 edges. Three attention layers over a graph that size do not fit into GPU memory. I cap each graph at 50,000 edges with reproducible edge subsampling and train with batch size 4.
 
-```text
-Event Camera
-     │
-     ▼
-Graph Construction
-     │
-     ▼
-Node Encoder
-     │
-     ▼
-GATv2 Backbone
-     │
-     ▼
-Sparse-to-Dense
-     │
-     ├───────────────┐
-     ▼               ▼
-Stride 8          Stride 16
-Detection Head    Detection Head
-     │               │
-     └───────┬───────┘
-             ▼
-      Object Detection
-```
+That is a trade-off I had to make, not a free win: fewer edges means less memory and faster training, but the model also sees less of the scene.
 
-The GNN processes the irregular event representation, while CNN-based detection heads operate on dense spatial feature maps.
+## Result: the model does not generalise yet
 
----
+![Training vs. validation loss](loss_curve.png)
 
-## My Contribution
+Training loss falls from about 1.75 to 1.0. Validation loss is lowest after the first epoch and then rises from about 2.0 to 2.8. The model overfits. It learns the training scenes instead of what a car or a pedestrian looks like as events, and mAP stays low.
 
-My main contribution was the **design and implementation of the GNN-based detection architecture and the associated training pipeline**.
+My reading of why:
+- The loss is not yet right for this setup. Getting a detection loss to work on sparse, projected graph features is harder than on normal images.
+- Subsampling to 50k edges throws away information, maybe the information the model would need to generalise.
+- The model has many parameters compared to how varied the GEN1 scenes are.
 
-Key areas:
+## What I learned
 
-- GATv2-based graph feature extraction
-- Node feature encoding
-- Sparse-to-dense feature projection
-- Multi-scale CNN detection heads
-- Anchor-based object detection
-- Detection loss and bounding-box decoding
-- GEN1 dataset integration
-- GPU memory and graph-size handling
-- Training and validation pipeline
-- Experiment monitoring and analysis
+- Architecture and hardware limits cannot be planned separately. Graph size, hidden size and batch size decided what was trainable at all.
+- A training curve that goes down means nothing without the validation curve next to it.
+- Next I want to measure inference speed against a frame-based YOLO baseline, and test whether a smaller model or smarter edge selection reduces the overfitting.
 
-The project provided practical experience at the intersection of **ML architecture, graph representations and computational constraints**.
+## Files
 
----
+| File | Content |
+|---|---|
+| `gen1_gnn_detector.py` | Model, detection heads, loss |
+| `gen1_dataset.py` | GEN1 loading and graph construction |
+| `train.py` | Training and validation loop (AdamW, warmup + cosine schedule, gradient clipping, checkpoints, TensorBoard / W&B) |
+| `config.yaml` | Hyperparameters |
 
-## Architecture
+## Run it
 
-### Event & Graph Representation
-
-SPAGNet operates on the **Prophesee GEN1 automotive detection dataset**.
-
-Unlike conventional image-based approaches, the input consists of asynchronous events containing:
-
-```text
-(x, y, timestamp, polarity)
-```
-
-These events are represented as a graph with neighbourhood relationships between events.
-
-The node encoder uses:
-
-```text
-polarity
-normalized x
-normalized y
-```
-
-Temporal information is retained in the event and graph representation.
-
----
-
-### GATv2 Backbone
-
-The graph features are processed by a three-layer **GATv2 backbone**.
-
-The main configuration uses:
-
-- 3 GATv2 layers
-- 4 attention heads
-- residual connections
-- LayerNorm
-- hidden dimension of 128
-
-The GNN extracts feature representations directly from the irregular event graph.
-
----
-
-### Sparse-to-Dense Projection
-
-The resulting graph features are converted into regular 2D feature maps using a scatter-based projection.
-
-```text
-GNN Node Features
-       │
-       ▼
-Spatial Grid Projection
-       │
-       ▼
-Scatter Aggregation
-       │
-       ▼
-Dense Feature Maps
-```
-
-Two spatial resolutions are generated:
-
-```text
-Stride 8
-Stride 16
-```
-
-These feature maps are then processed by the multi-scale detection heads.
-
----
-
-### Object Detection
-
-Each detection scale uses a lightweight CNN detection head.
-
-The detection heads predict:
-
-- bounding box coordinates
-- objectness
-- class probabilities
-
-The predictions from the different scales are decoded and combined before applying **Non-Maximum Suppression (NMS)**.
-
----
-
-## Engineering Challenge: GPU Memory
-
-A major engineering challenge was the size of the event graphs.
-
-Preprocessed samples can contain **hundreds of thousands of edges**, with some graphs reaching approximately:
-
-```text
-~800,000 edges
-```
-
-Processing such graphs through multiple GATv2 layers creates substantial GPU memory requirements.
-
-To make training feasible, the number of edges is limited through reproducible edge subsampling:
-
-```text
-~800k edges
-      │
-      ▼
-Edge Subsampling
-      │
-      ▼
-max_edges = 50,000
-```
-
-The baseline configuration uses:
-
-```yaml
-batch_size: 4
-hidden_dim: 128
-max_edges: 50000
-```
-
-This introduces an important engineering trade-off between:
-
-```text
-Graph information
-       ↕
-GPU memory
-       ↕
-Computational cost
-```
-
-This aspect of the project was particularly relevant from a systems and hardware perspective.
-
----
-
-## Training Pipeline
-
-The project includes a complete training and validation pipeline rather than only the model implementation.
-
-The training setup includes:
-
-- AdamW optimizer
-- weight decay
-- learning-rate warmup
-- cosine learning-rate scheduling
-- gradient clipping
-- checkpointing and resume
-- TensorBoard logging
-- Weights & Biases integration
-- training and validation monitoring
-
-Simplified training pipeline:
-
-```text
-GEN1 Dataset
-     │
-     ▼
-Graph DataLoader
-     │
-     ▼
-GNN Detector
-     │
-     ▼
-Detection Loss
-     │
-     ▼
-Backpropagation
-     │
-     ▼
-AdamW + Scheduler
-     │
-     ▼
-Checkpoint / Logging
-```
-
----
-
-## Training Behaviour
-
-The experiments revealed a significant **generalization problem**.
-
-![Training vs Validation Loss](./loss_curve.png)
-
-The training loss continuously decreases, while the validation loss reaches its minimum very early and subsequently increases.
-
-In the shown experiment:
-
-```text
-Training loss
-~1.75 → ~1.0
-
-Validation loss
-~2.0 → ~2.8
-```
-
-The best validation loss occurs around **epoch 1**, indicating strong overfitting in this configuration.
-
-Rather than presenting this as a successful benchmark result, the experiment is useful for demonstrating how the architecture was **evaluated, analysed and iteratively assessed**.
-
----
-
-## Key Takeaways
-
-This project provided practical experience in:
-
-- designing and implementing a non-trivial GNN architecture
-- working with irregular event-based data
-- combining GNN and CNN processing
-- handling large graph structures
-- analysing GPU memory constraints
-- building a complete training pipeline
-- interpreting training and validation behaviour
-- identifying overfitting and architectural limitations
-
-A key lesson was that **ML architecture and computational constraints cannot be considered independently**.
-
-Graph size, feature dimensions and batch size directly influence memory consumption and computational feasibility.
-
----
-
-## Technologies
-
-### Machine Learning
-
-- PyTorch
-- PyTorch Geometric
-- Torch Scatter
-- Torchvision
-
-### Architecture
-
-- Graph Neural Networks
-- GATv2
-- CNNs
-- Multi-scale object detection
-- Anchor-based detection
-
-### Training
-
-- AdamW
-- Learning-rate scheduling
-- Gradient clipping
-- TensorBoard
-- Weights & Biases
-
-### Compute
-
-- NVIDIA GPU
-- CUDA 11.8
-
----
-
-## Project Structure
-
-```text
-SPAGNet/
-│
-├── README.md
-├── fig4_architecture.png
-├── loss_curve.png
-│
-├── gen1_gnn_detector.py
-│   └── GNN architecture, detection heads and loss
-│
-├── gen1_dataset.py
-│   └── Dataset interface and graph processing
-│
-├── train.py
-│   └── Training and validation pipeline
-│
-├── config.yaml
-│   └── Experiment configuration
-│
-└── requirements.txt
-    └── Python dependencies
-```
-
----
-
-## Installation
-
-The project was developed with:
-
-```text
-Python 3.10
-PyTorch 2.1
-CUDA 11.8
-PyTorch Geometric
-Torch Scatter
-Torch Sparse
-Torchvision
-TensorBoard
-Weights & Biases
-```
-
-Install the required Python packages:
+Python 3.10, PyTorch 2.1, CUDA 11.8, PyTorch Geometric.
 
 ```bash
 pip install -r requirements.txt
-```
-
----
-
-## Dataset
-
-The **GEN1 dataset is not included in this repository**.
-
-The dataset must be obtained separately and preprocessed before training.
-
-Expected structure:
-
-```text
-data/
-├── train/
-├── val/
-└── processed/
-```
-
----
-
-## Training
-
-After preparing the dataset and configuring `config.yaml`, training can be started with:
-
-```bash
-python train.py \
-    --data data \
-    --config config.yaml \
-    --output runs/
-```
-
-Training logs can be inspected using TensorBoard:
-
-```bash
+python train.py --data data --config config.yaml --output runs/
 tensorboard --logdir runs/
 ```
 
----
+The GEN1 dataset is not included. Download it from Prophesee and run the AEGNN preprocessing first, so that `data/train`, `data/val` and `data/processed` exist.
 
-## References
+## Built on
 
-The implementation builds on concepts from:
-
-- **AEGNN** – Event-based graph neural network processing
-- **DAGR** – Event-based object detection
-- **Prophesee GEN1** – Event-based automotive detection dataset
-- **PyTorch Geometric** – Graph neural network framework
-- **PyTorch** – Deep learning framework
-
----
-
-## Project Context
-
-**Project Type:** University Project  
-**Institution:** Technische Hochschule Ingolstadt  
-**Project:** SPAGNet – GEN1 Event-based GNN Detector  
-**Primary Contribution:** GNN architecture and training pipeline
-
-This project was developed as an academic and research-oriented prototype for investigating graph-based processing of event-camera data and its integration with conventional object detection.
+- AEGNN (Schaefer et al., CVPR 2022): event preprocessing and graph construction
+- DAGR (Gehrig & Scaramuzza, Nature 2024): GNN + CNN detection design
+- Prophesee GEN1 automotive detection dataset
